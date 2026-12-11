@@ -10,9 +10,9 @@
 
 | 前沿技术（Qwen4 / DeepSeek 同源） | 本项目对应实现 | 解决什么问题 |
 | :--- | :--- | :--- |
-| **3:1 混合注意力（Hybrid Attention）** | `GatedDeltaNet` + `GatedFullAttention` (`picolm/model.py`) | 每 4 层 = 3 层 **Gated DeltaNet**（线性注意力，训练用精确分块并行 WY 分解，推理只维护 $O(1)$ 固定大小状态矩阵）+ 1 层 **门控全注意力**（精准全局检索） |
+| **3:1 混合注意力（Hybrid Attention）** | `GatedDeltaNet` + `GatedFullAttention` (`picolm/model.py`) | 每 4 层 = 3 层 **Gated DeltaNet**（跨块并行 WY 分解训练 `chunk_size=64`，推理 $O(1)$ 固定大小状态矩阵）+ 1 层 **门控全注意力**（精准全局检索） |
 | **QK-Norm + 注意力输出门控** | `GatedFullAttention` (`picolm/model.py`) | Q/K 进点积前先做 RMSNorm 防止梯度发散；输出前乘 Sigmoid 门控消除 Attention Sink |
-| **稀疏 MoE + 共享专家 + 无辅助损失均衡** | `SparseMoE` (`picolm/model.py`) | 每层 8 个路由专家（Top-2 激活）+ 1 个常驻共享专家，动态 bias 负载均衡，让总容量与单次计算量解耦 |
+| **稀疏 MoE + 共享专家 + 无辅助损失均衡** | `SparseMoE` (`picolm/model.py`) | 每层 8 个路由专家（Top-2 激活，零循环批量 `torch.bmm` 训练 + 零同步 `einsum` 解码）+ 1 个常驻共享专家，动态 bias 负载均衡 |
 | **Engram N-gram 条件记忆查表** | `EngramModule` (`picolm/model.py`) | 在浅层对 2-gram / 3-gram 做确定性哈希查表 + 上下文门控融合，把常见词组记忆卸载到 $O(1)$ 查表 |
 | **MTP（Multi-Token Prediction）** | `MTPHead` (`picolm/model.py`) | 训练时同时预测 `t+1` 与 `t+2`，提供更密集的监督信号并提升样本效率 |
 
@@ -29,8 +29,8 @@
 | 预设 (`--preset`) | 架构类型 | 总参数量 | 单次激活参数 | 推荐用途 | Colab 预估消耗（L4 / A100） |
 | :--- | :--- | :---: | :---: | :--- | :--- |
 | `tiny` | picolm (Hybrid) | ~2.0M | ~1.4M | 本地 CPU 几秒冒烟测试、调试代码 | 0 积分（本地 CPU 跑） |
-| `small` ⭐ | picolm (Hybrid) | ~45M | ~22M | **Colab 首轮闲聊实战推荐**（250MB 语料 + 6万条短对话） | 约 35～60 积分 |
-| `medium` | picolm (Hybrid) | ~161M | ~74M | **Colab 进阶版**，对话流畅度与常识显著提升 | 约 200～450 积分 |
+| `small` | picolm (Hybrid) | ~45M | ~22M | 快速端到端验证、轻量闲聊 | 约 10～30 积分 |
+| `medium` ⭐ | picolm (Hybrid) | ~161M | ~74M | **v2 主力推荐**（1.2GB 语料 + 10万条干净中英对话），语义相关度与流畅度显著跃升 | 约 30～100 积分 |
 | `small-dense` | 经典 Dense | ~24M | ~24M | 传统全注意力 + Dense SwiGLU 对照组，用于 A/B 对比 | 约 30～60 积分 |
 
 ---
@@ -96,11 +96,11 @@ uv pip install --python .venv/bin/python --no-deps -e .
 ## 4. Google Colab GPU 实战训练
 
 直接将 [`colab_train.ipynb`](colab_train.ipynb) 上传到 Google Colab，选择 **A100 / L4** 运行时，按单元格顺序执行即可：
-1. **自动挂载 Google Drive**：所有 `latest.pt` / `best.pt` / `metrics.jsonl` 均以原子写入方式存到 Drive (`/content/drive/MyDrive/picolm_runs/small`)，断连重跑即自动 `--resume auto` 续训。
-2. **高速本机盘读数据**：通过 [`scripts/prepare_data.py`](scripts/prepare_data.py) 从 HuggingFace 免费流式拉取（英文 `FineWeb-Edu` + 中文 `chinese-fineweb-edu` + `UltraChat 200k` + `Belle 0.5M`），默认开启流畅闲聊过滤（去掉长作文/代码/表格/链接），存于 Colab 本机 SSD `/content/data`。
-3. **把训好的模型下回本地 CPU 聊**：Notebook 最后一步会导出精简权重（`small` 约 90MB）+ `tokenizer.json` 到你的 Drive，下载回本地后运行：
+1. **自动挂载 Google Drive**：所有 `latest.pt` / `best.pt` / `metrics.jsonl` 均以原子写入方式存到 Drive (`/content/drive/MyDrive/picolm_runs/medium`)，断连重跑即自动 `--resume auto` 续训。
+2. **高速本机盘读数据**：通过 [`scripts/prepare_data.py`](scripts/prepare_data.py) 从 HuggingFace 免费流式拉取（预训练：英文 `FineWeb-Edu` + 中文 `chinese-fineweb-edu`；对话微调：英文 `HuggingFaceTB/smol-smoltalk` + 中文 `shibing624/alpaca-zh` & `Mxode/Chinese-Instruct`），默认开启流畅闲聊与拒答套话过滤，存于 Colab 本机 SSD `/content/data`。
+3. **把训好的模型下回本地 CPU 聊**：Notebook 最后一步会导出精简权重（`medium` 约 315MB / `small` 约 98MB）+ `tokenizer.json` 到你的 Drive，下载回本地后运行：
    ```bash
-   .venv/bin/python scripts/chat.py --checkpoint model_fp16.pt --tokenizer tokenizer.json
+   PYTHONUTF8=1 .venv/bin/python scripts/chat.py --checkpoint model_fp16.pt --tokenizer tokenizer.json
    ```
 
 ## License
