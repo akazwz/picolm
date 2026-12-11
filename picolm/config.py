@@ -27,7 +27,7 @@ class ModelConfig:
     # "full":   all full-attention layers (classic baseline)
     attention_mode: str = "hybrid"
     full_attention_interval: int = 4
-    deltanet_chunk_size: int = 32
+    deltanet_chunk_size: int = 64
     deltanet_conv_kernel: int = 4
     qk_norm: bool = True
     attn_output_gate: bool = True
@@ -155,7 +155,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "max_seq_len": 512,
         "attention_mode": "hybrid",
         "full_attention_interval": 4,
-        "deltanet_chunk_size": 32,
+        "deltanet_chunk_size": 64,
         "deltanet_conv_kernel": 4,
         "qk_norm": True,
         "attn_output_gate": True,
@@ -182,7 +182,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "max_seq_len": 1024,
         "attention_mode": "hybrid",
         "full_attention_interval": 4,
-        "deltanet_chunk_size": 32,
+        "deltanet_chunk_size": 64,
         "deltanet_conv_kernel": 4,
         "qk_norm": True,
         "attn_output_gate": True,

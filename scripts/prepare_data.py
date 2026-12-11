@@ -3,12 +3,12 @@
 Datasets used (all open, Parquet/JSON-native, streamable):
   - Pretrain EN: HuggingFaceFW/fineweb-edu (subset: sample-10BT)
   - Pretrain ZH: opencsg/chinese-fineweb-edu
-  - SFT EN:      HuggingFaceH4/ultrachat_200k (split: train_sft)
-  - SFT ZH:      BelleGroup/train_0.5M_CN (split: train)
+  - SFT EN:      HuggingFaceTB/smol-smoltalk (split: train)
+  - SFT ZH:      shibing624/alpaca-zh (split: train) + Mxode/Chinese-Instruct (split: train)
 
 By default, SFT preparation enables `--casual-chat` filtering to drop heavy code blocks,
-URLs, HTML/markdown tables, and overly long essays so a small (~45M) model focuses on
-fluent, natural bilingual conversation.
+URLs, HTML/markdown tables, long essays, and stiff AI refusal / missing-context boilerplate
+so small/medium models focus on natural, on-topic bilingual conversation.
 """
 
 from __future__ import annotations
@@ -35,6 +35,27 @@ _NON_CHAT_MARKERS = (
     '{"',
 )
 
+_BOILERPLATE_PHRASES = (
+    "作为一个语言模型",
+    "作为人工智能",
+    "作为ai",
+    "无法为您提供实时",
+    "以上文章",
+    "上述文章",
+    "提供的文章",
+    "提供的文本",
+    "根据文章",
+    "as an ai",
+    "as a language model",
+    "don't have access to",
+    "do not have access to",
+    "the article",
+    "provided text",
+    "above text",
+    "the passage",
+    "you are referring to",
+)
+
 IDENTITY_DIALOGUES: list[list[dict[str, str]]] = [
     [
         {"role": "user", "content": "你好"},
@@ -44,7 +65,7 @@ IDENTITY_DIALOGUES: list[list[dict[str, str]]] = [
         {"role": "user", "content": "你好，请介绍一下你自己。"},
         {
             "role": "assistant",
-            "content": "你好！我是 picolm，一个从零训练的中英双语闲聊小模型，可以陪你用中文或英文聊聊天、回答一些日常小问题。",
+            "content": "你好！我是 picolm，一个从零训练的中英双语闲聊小模型，可以陪你用中文或英文聊聊天、回答日常小问题。",
         },
     ],
     [
@@ -55,8 +76,16 @@ IDENTITY_DIALOGUES: list[list[dict[str, str]]] = [
         },
     ],
     [
+        {"role": "user", "content": "你叫什么名字？"},
+        {"role": "assistant", "content": "我叫 picolm，很高兴和你聊天！"},
+    ],
+    [
         {"role": "user", "content": "早上好！"},
         {"role": "assistant", "content": "早上好！祝你今天精力充沛，一切顺利！"},
+    ],
+    [
+        {"role": "user", "content": "晚上好"},
+        {"role": "assistant", "content": "晚上好！今天忙了一天辛苦了，想聊点什么放松一下吗？"},
     ],
     [
         {"role": "user", "content": "晚安"},
@@ -65,6 +94,13 @@ IDENTITY_DIALOGUES: list[list[dict[str, str]]] = [
     [
         {"role": "user", "content": "今天心情怎么样？"},
         {"role": "assistant", "content": "我今天状态很不错！你呢，有什么开心或者想吐槽的事吗？"},
+    ],
+    [
+        {"role": "user", "content": "今天天气真好，适合做什么？"},
+        {
+            "role": "assistant",
+            "content": "好天气最适合出门走走啦！可以去公园散步、骑骑车、晒晒太阳，或者找家喜欢的咖啡馆坐一会儿。",
+        },
     ],
     [
         {"role": "user", "content": "你会说英语吗？"},
@@ -81,6 +117,10 @@ IDENTITY_DIALOGUES: list[list[dict[str, str]]] = [
         },
     ],
     [
+        {"role": "user", "content": "谢谢你！"},
+        {"role": "assistant", "content": "不客气！随时欢迎再来找我聊天。"},
+    ],
+    [
         {"role": "user", "content": "Hello!"},
         {"role": "assistant", "content": "Hello! How is your day going?"},
     ],
@@ -94,6 +134,17 @@ IDENTITY_DIALOGUES: list[list[dict[str, str]]] = [
             "role": "assistant",
             "content": "I am picolm, a small bilingual language model trained from scratch for casual Chinese and English chat.",
         },
+    ],
+    [
+        {"role": "user", "content": "Hello! Who are you?"},
+        {
+            "role": "assistant",
+            "content": "Hi there! I'm picolm, a lightweight bilingual chat model trained from scratch. Nice to meet you!",
+        },
+    ],
+    [
+        {"role": "user", "content": "What is your name?"},
+        {"role": "assistant", "content": "My name is picolm. It's nice to chat with you!"},
     ],
     [
         {"role": "user", "content": "What can you do?"},
@@ -114,23 +165,35 @@ IDENTITY_DIALOGUES: list[list[dict[str, str]]] = [
         },
     ],
     [
+        {"role": "user", "content": "Good morning!"},
+        {"role": "assistant", "content": "Good morning! Hope you have a wonderful and productive day ahead."},
+    ],
+    [
         {"role": "user", "content": "Good night!"},
         {"role": "assistant", "content": "Good night! Sleep well and talk to you next time."},
     ],
     [
         {"role": "user", "content": "Thank you!"},
-        {"role": "assistant", "content": "You're welcome! Let me know if you want to chat more."},
+        {"role": "assistant", "content": "You're welcome! Let me know anytime you want to chat."},
+    ],
+    [
+        {"role": "user", "content": "Bye!"},
+        {"role": "assistant", "content": "Bye! Take care and see you next time!"},
     ],
 ]
 
 
-def is_casual_chat_text(text: str, min_chars: int = 2, max_chars: int = 380) -> bool:
-    """Return True if text is concise and free of heavy code/HTML/URL/table artifacts."""
+def is_casual_chat_text(text: str, min_chars: int = 2, max_chars: int = 750) -> bool:
+    """Return True if text is concise and free of code/HTML/URL/table & refusal boilerplate."""
     cleaned = text.strip()
     if len(cleaned) < min_chars or len(cleaned) > max_chars:
         return False
     lowered = cleaned.lower()
-    return not any(marker in lowered for marker in _NON_CHAT_MARKERS)
+    if any(marker in lowered for marker in _NON_CHAT_MARKERS):
+        return False
+    if any(phrase in lowered for phrase in _BOILERPLATE_PHRASES):
+        return False
+    return True
 
 
 def _extract_text(row: dict[str, Any]) -> str:
@@ -253,26 +316,45 @@ def _passes_sft_filter(
     return True
 
 
+def _iter_zh_sft_sources():
+    """Yield clean Chinese (user, assistant) pairs from alpaca-zh first, then Mxode/Chinese-Instruct."""
+    ds_alpaca = load_dataset("shibing624/alpaca-zh", split="train", streaming=True)
+    for row in ds_alpaca:
+        inst = str(row.get("instruction", "")).strip()
+        inp = str(row.get("input", "")).strip()
+        out = str(row.get("output", "")).strip()
+        if inst and out:
+            yield (f"{inst}\n{inp}".strip() if inp else inst), out
+
+    ds_mxode = load_dataset("Mxode/Chinese-Instruct", split="train", streaming=True)
+    for row in ds_mxode:
+        prompt = str(row.get("prompt", "")).strip()
+        resp = str(row.get("response", "")).strip()
+        if prompt and resp:
+            yield prompt, resp
+
+
 def prepare_sft(
     out_path: Path,
     target_samples: int,
     zh_ratio: float,
     casual_chat: bool = True,
-    max_user_chars: int = 260,
-    max_assistant_chars: int = 380,
+    max_user_chars: int = 400,
+    max_assistant_chars: int = 750,
     seed: int = 42,
 ) -> None:
     rng = random.Random(seed)
     print(
-        f"Opening streaming SFT datasets (EN: ultrachat_200k, ZH: BelleGroup/train_0.5M_CN) "
+        f"Opening streaming SFT datasets (EN: smol-smoltalk, ZH: alpaca-zh + Mxode/Chinese-Instruct) "
         f"[casual_chat={casual_chat}, user<={max_user_chars}, assistant<={max_assistant_chars}]..."
     )
-    ds_en = iter(load_dataset("HuggingFaceH4/ultrachat_200k", split="train_sft", streaming=True))
-    ds_zh = iter(load_dataset("BelleGroup/train_0.5M_CN", split="train", streaming=True))
+    ds_en = iter(load_dataset("HuggingFaceTB/smol-smoltalk", split="train", streaming=True))
+    ds_zh = iter(_iter_zh_sft_sources())
 
     records: list[list[dict[str, str]]] = []
-    # Inject built-in bilingual casual identity & greeting dialogues
-    for _ in range(8):
+    # Mix ~1% clean bilingual casual identity & greeting dialogues so greetings are rock-solid
+    identity_reps = max(8, target_samples // (100 * len(IDENTITY_DIALOGUES)))
+    for _ in range(identity_reps):
         records.extend(IDENTITY_DIALOGUES)
 
     zh_count = 0
@@ -284,41 +366,37 @@ def prepare_sft(
     while (zh_count + en_count) < target_samples and not (zh_exhausted and en_exhausted):
         pick_zh = (rng.random() < zh_ratio and not zh_exhausted) or en_exhausted
         try:
-            row = next(ds_zh if pick_zh else ds_en)
+            if pick_zh:
+                user_text, out = next(ds_zh)
+                msgs = [
+                    {"role": "user", "content": user_text},
+                    {"role": "assistant", "content": out},
+                ]
+                if not _passes_sft_filter(msgs, casual_chat, max_user_chars, max_assistant_chars):
+                    continue
+                records.append(msgs)
+                zh_count += 1
+                pbar.update(1)
+            else:
+                row = next(ds_en)
+                msgs = _clean_messages(row.get("messages"))
+                if msgs is None:
+                    continue
+                # Drop verbose system prompts and keep up to 2 turns (4 messages)
+                msgs = [m for m in msgs if m["role"] != "system"][:4]
+                if len(msgs) < 2 or msgs[0]["role"] != "user":
+                    continue
+                if not _passes_sft_filter(msgs, casual_chat, max_user_chars, max_assistant_chars):
+                    continue
+                records.append(msgs)
+                en_count += 1
+                pbar.update(1)
         except StopIteration:
             if pick_zh:
                 zh_exhausted = True
             else:
                 en_exhausted = True
             continue
-
-        if pick_zh:
-            inst = str(row.get("instruction", "")).strip()
-            inp = str(row.get("input", "")).strip()
-            out = str(row.get("output", "")).strip()
-            if not inst or not out:
-                continue
-            user_text = f"{inst}\n{inp}".strip() if inp else inst
-            msgs = [
-                {"role": "user", "content": user_text},
-                {"role": "assistant", "content": out},
-            ]
-            if not _passes_sft_filter(msgs, casual_chat, max_user_chars, max_assistant_chars):
-                continue
-            records.append(msgs)
-            zh_count += 1
-            pbar.update(1)
-        else:
-            msgs = _clean_messages(row.get("messages"))
-            if msgs is None:
-                continue
-            # Keep up to 2 turns (4 messages) so small models fit cleanly in max_seq_len
-            msgs = msgs[:4]
-            if not _passes_sft_filter(msgs, casual_chat, max_user_chars, max_assistant_chars):
-                continue
-            records.append(msgs)
-            en_count += 1
-            pbar.update(1)
 
     pbar.close()
     rng.shuffle(records)
@@ -330,23 +408,23 @@ def prepare_sft(
 
     print(
         f"Saved SFT data to {out_path}: {len(records):,} dialogues "
-        f"(ZH: {zh_count:,}, EN: {en_count:,}, Identity: {len(IDENTITY_DIALOGUES) * 8})"
+        f"(ZH: {zh_count:,}, EN: {en_count:,}, Identity: {len(IDENTITY_DIALOGUES) * identity_reps})"
     )
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Stream bilingual pretrain & SFT datasets.")
     parser.add_argument("--out-dir", type=str, default="data/bilingual")
-    parser.add_argument("--pretrain-mb", type=float, default=250.0, help="Target pretrain UTF-8 MB")
-    parser.add_argument("--sft-samples", type=int, default=60000, help="Target SFT dialogue count")
+    parser.add_argument("--pretrain-mb", type=float, default=1200.0, help="Target pretrain UTF-8 MB")
+    parser.add_argument("--sft-samples", type=int, default=100000, help="Target SFT dialogue count")
     parser.add_argument("--zh-ratio", type=float, default=0.5, help="Chinese data proportion (0..1)")
     parser.add_argument(
         "--no-casual-chat",
         action="store_true",
         help="Disable concise casual-chat SFT filtering (allow long essays/code)",
     )
-    parser.add_argument("--max-user-chars", type=int, default=260)
-    parser.add_argument("--max-assistant-chars", type=int, default=380)
+    parser.add_argument("--max-user-chars", type=int, default=400)
+    parser.add_argument("--max-assistant-chars", type=int, default=750)
     parser.add_argument("--skip-pretrain", action="store_true")
     parser.add_argument("--skip-sft", action="store_true")
     parser.add_argument("--seed", type=int, default=42)

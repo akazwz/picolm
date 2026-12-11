@@ -45,6 +45,49 @@ def test_casual_chat_filter() -> None:
     assert not is_casual_chat_text('{"key": "value"}', min_chars=2, max_chars=260)
     assert not is_casual_chat_text("长" * 400, min_chars=2, max_chars=260)
     assert not is_casual_chat_text("a", min_chars=2, max_chars=260)
+    # Reject stiff AI refusal & missing-article boilerplate
+    assert not is_casual_chat_text("很抱歉，作为一个语言模型，我无法为您提供实时天气。", min_chars=2, max_chars=260)
+    assert not is_casual_chat_text("I don't have access to the article you mentioned.", min_chars=2, max_chars=260)
+
+
+def test_sparse_moe_batched_matches_tiny_exact() -> None:
+    """Verify batched torch.bmm SparseMoE path matches zero-sync einsum tiny path."""
+    torch.manual_seed(7)
+    cfg = ModelConfig.from_preset("tiny", vocab_size=256, max_seq_len=32)
+    model = PicoLM(cfg)
+    model.eval()
+    moe = model.layers[0].ffn
+    x = torch.randn(2, 6, cfg.d_model)  # 12 tokens -> triggers batched bmm path
+
+    with torch.no_grad():
+        out_batched, _ = moe(x)
+        # Run token-by-token (n_tokens=1 -> triggers tiny einsum path)
+        out_tiny_parts = []
+        for b in range(x.size(0)):
+            tok_parts = []
+            for t in range(x.size(1)):
+                o_t, _ = moe(x[b : b + 1, t : t + 1])
+                tok_parts.append(o_t)
+            out_tiny_parts.append(torch.cat(tok_parts, dim=1))
+        out_tiny = torch.cat(out_tiny_parts, dim=0)
+
+    assert torch.allclose(out_batched, out_tiny, atol=1e-4, rtol=1e-4), (
+        f"SparseMoE bmm vs einsum max diff: {(out_batched - out_tiny).abs().max().item()}"
+    )
+
+
+def test_legacy_moe_checkpoint_loads_if_present() -> None:
+    """Verify v1 ModuleList SparseMoE checkpoint loads transparently into stacked 3D SparseMoE."""
+    legacy_path = Path("runs/small_v1/model_fp16.pt")
+    if not legacy_path.exists():
+        pytest.skip("runs/small_v1/model_fp16.pt not present")
+    ckpt = torch.load(legacy_path, map_location="cpu", weights_only=False)
+    model = PicoLM(ModelConfig.from_dict(ckpt["config"]))
+    model.load_state_dict(ckpt["model"])
+    model.eval()
+    with torch.no_grad():
+        logits, _, _ = model(torch.randint(4, 100, (1, 8)))
+    assert logits.shape == (1, 8, model.config.vocab_size) and torch.isfinite(logits).all()
 
 
 def test_tokenizer_bilingual_and_chat_mask(tmp_path: Path) -> None:

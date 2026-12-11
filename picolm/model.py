@@ -161,6 +161,63 @@ def deltanet_chunk(
     return o_c, state_next
 
 
+def deltanet_chunks_parallel(
+    q_ch: torch.Tensor,
+    k_ch: torch.Tensor,
+    v_ch: torch.Tensor,
+    la_ch: torch.Tensor,
+    beta_ch: torch.Tensor,
+    state: torch.Tensor,
+    lower_mask: torch.Tensor,
+    strict_lower_mask: torch.Tensor,
+    eye: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Cross-chunk parallel WY decomposition for all N chunks in a single batched GPU pass.
+
+    Args:
+        q_ch, k_ch, v_ch: (B, H, N, C, d_h) float32
+        la_ch, beta_ch:   (B, H, N, C) float32
+        state:            (B, H, d_h, d_h) float32
+    Returns:
+        (o_full, state_next): (B, H, N * C, d_h) and (B, H, d_h, d_h)
+    """
+    b, h, n_chunks, c, d_h = q_ch.shape
+
+    # Compute all chunk-independent WY matrices across all N chunks in one batched pass
+    g = torch.cumsum(la_ch, dim=-1)  # (B, H, N, C)
+    diff = g.unsqueeze(-1) - g.unsqueeze(-2)  # (B, H, N, C, C)
+    decay_mat = torch.exp(diff.masked_fill(~lower_mask, -1e9)) * lower_mask
+
+    k_beta = k_ch * beta_ch.unsqueeze(-1)
+    kk = torch.matmul(k_beta, k_ch.transpose(-1, -2))
+    l_mat = (kk * decay_mat).masked_fill(~strict_lower_mask, 0.0)
+    m_mat = eye + l_mat
+
+    exp_g = torch.exp(g)
+    rhs_u = v_ch * beta_ch.unsqueeze(-1)
+    rhs_w = k_ch * (beta_ch * exp_g).unsqueeze(-1)
+    sol = torch.linalg.solve_triangular(
+        m_mat, torch.cat([rhs_u, rhs_w], dim=-1), upper=False, unitriangular=True
+    )
+    u_all, w_all = sol.split(d_h, dim=-1)  # (B, H, N, C, d_h)
+
+    q_scaled_all = q_ch * exp_g.unsqueeze(-1)
+    qk_all = torch.matmul(q_ch, k_ch.transpose(-1, -2)) * decay_mat
+    decay_end_all = torch.exp(g[..., -1:] - g)
+    k_end_t_all = (k_ch * decay_end_all.unsqueeze(-1)).transpose(-1, -2)  # (B, H, N, d_h, C)
+    gamma_end_all = torch.exp(g[..., -1]).unsqueeze(-1).unsqueeze(-1)  # (B, H, N, 1, 1)
+
+    # Tiny sequential recurrence across chunk boundaries only (e.g. 8 iterations for T=512, C=64)
+    o_chunks = []
+    for i in range(n_chunks):
+        v_tilde = u_all[:, :, i] - torch.matmul(w_all[:, :, i], state)
+        o_i = torch.matmul(q_scaled_all[:, :, i], state) + torch.matmul(qk_all[:, :, i], v_tilde)
+        state = state * gamma_end_all[:, :, i] + torch.matmul(k_end_t_all[:, :, i], v_tilde)
+        o_chunks.append(o_i)
+
+    return torch.cat(o_chunks, dim=2), state
+
+
 def deltanet_recurrent(
     q_r: torch.Tensor,
     k_r: torch.Tensor,
@@ -226,6 +283,16 @@ class GatedDeltaNet(nn.Module):
         self.o_proj = nn.Linear(self.d_model, self.d_model, bias=False)
         self.dropout = nn.Dropout(config.dropout)
 
+        # Pre-registered chunk masks to avoid per-forward GPU tensor allocations
+        c = self.chunk_size
+        self.register_buffer("_tril_mask", torch.tril(torch.ones(c, c, dtype=torch.bool)), persistent=False)
+        self.register_buffer(
+            "_strict_tril_mask",
+            torch.tril(torch.ones(c, c, dtype=torch.bool), diagonal=-1),
+            persistent=False,
+        )
+        self.register_buffer("_eye", torch.eye(c, dtype=torch.float32), persistent=False)
+
     def forward(
         self,
         x: torch.Tensor,
@@ -267,22 +334,24 @@ class GatedDeltaNet(nn.Module):
         log_alpha = F.logsigmoid(self.a_proj(x).float()).transpose(1, 2)  # (B, H, T)
         beta = torch.sigmoid(self.b_proj(x).float()).transpose(1, 2)  # (B, H, T)
 
-        # 4. Run chunkwise parallel WY over full chunks + recurrent step over remainder
+        # 4. Run cross-chunk parallel WY over all full chunks + recurrent step over remainder
         out_parts: list[torch.Tensor] = []
         n_full = t // self.chunk_size
-        pos = 0
-        for _ in range(n_full):
-            end = pos + self.chunk_size
-            o_c, state = deltanet_chunk(
-                q_f32[:, :, pos:end],
-                k_f32[:, :, pos:end],
-                v_f32[:, :, pos:end],
-                log_alpha[:, :, pos:end],
-                beta[:, :, pos:end],
+        pos = n_full * self.chunk_size
+        if n_full > 0:
+            c = self.chunk_size
+            o_full, state = deltanet_chunks_parallel(
+                q_f32[:, :, :pos].view(b, self.n_heads, n_full, c, self.head_dim),
+                k_f32[:, :, :pos].view(b, self.n_heads, n_full, c, self.head_dim),
+                v_f32[:, :, :pos].view(b, self.n_heads, n_full, c, self.head_dim),
+                log_alpha[:, :, :pos].view(b, self.n_heads, n_full, c),
+                beta[:, :, :pos].view(b, self.n_heads, n_full, c),
                 state,
+                self._tril_mask,
+                self._strict_tril_mask,
+                self._eye,
             )
-            out_parts.append(o_c)
-            pos = end
+            out_parts.append(o_full)
 
         if pos < t:
             o_r, state = deltanet_recurrent(
@@ -417,25 +486,74 @@ class SwiGLU(nn.Module):
 
 
 class SparseMoE(nn.Module):
-    """Sparse Mixture-of-Experts with Shared Expert & Aux-Loss-Free load balancing."""
+    """Sparse Mixture-of-Experts with Shared Expert & Aux-Loss-Free load balancing.
+
+    Uses stacked 3D expert weights for zero-loop batched `torch.bmm` during training/prefill
+    and zero-sync active-only `einsum` during tiny single-token decoding.
+    """
 
     def __init__(self, config: ModelConfig) -> None:
         super().__init__()
         self.n_experts = config.n_routed_experts
         self.top_k = config.n_active_experts
+        self.d_model = config.d_model
+        self.expert_dim = config.moe_expert_dim
         self.bias_update_speed = config.moe_bias_update_speed
 
         self.router = nn.Linear(config.d_model, self.n_experts, bias=False)
         # Aux-loss-free dynamic bias (DeepSeek-V3 / Qwen4 style)
         self.register_buffer("expert_bias", torch.zeros(self.n_experts))
 
-        self.experts = nn.ModuleList(
-            [
-                SwiGLU(config.d_model, config.moe_expert_dim, config.dropout)
-                for _ in range(self.n_experts)
-            ]
-        )
+        # Stacked 3D routed expert weights: (E, D, d_ff) and (E, d_ff, D)
+        self.w_gate = nn.Parameter(torch.empty(self.n_experts, config.d_model, self.expert_dim))
+        self.w_up = nn.Parameter(torch.empty(self.n_experts, config.d_model, self.expert_dim))
+        self.w_down = nn.Parameter(torch.empty(self.n_experts, self.expert_dim, config.d_model))
+        self.dropout = nn.Dropout(config.dropout)
+
         self.shared_expert = SwiGLU(config.d_model, config.moe_shared_dim, config.dropout)
+
+    def _forward_tiny(
+        self, x_flat: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor
+    ) -> torch.Tensor:
+        """Zero-sync active-only einsum path for single-token / tiny inference (N <= 4)."""
+        gate = torch.einsum("nd,nkdf->nkf", x_flat, self.w_gate[topk_idx])
+        up = torch.einsum("nd,nkdf->nkf", x_flat, self.w_up[topk_idx])
+        act = self.dropout(F.silu(gate) * up)
+        exp_out = torch.einsum("nkf,nkfd->nkd", act, self.w_down[topk_idx])
+        return (exp_out * topk_weights.unsqueeze(-1)).sum(dim=1)
+
+    def _forward_batched(
+        self,
+        x_flat: torch.Tensor,
+        topk_idx: torch.Tensor,
+        topk_weights: torch.Tensor,
+        counts: torch.Tensor,
+    ) -> torch.Tensor:
+        """Zero-loop batched torch.bmm path running all E experts simultaneously."""
+        n_tokens, d = x_flat.shape
+        flat_e = topk_idx.reshape(-1)
+        flat_w = topk_weights.reshape(-1, 1)
+        flat_tok = torch.arange(n_tokens, device=x_flat.device).repeat_interleave(self.top_k)
+
+        order = torch.argsort(flat_e)
+        sorted_e = flat_e[order]
+        sorted_tok = flat_tok[order]
+        sorted_w = flat_w[order]
+
+        max_c = int(counts.max().item())
+        starts = F.pad(counts.cumsum(0)[:-1], (1, 0))
+        slot_pos = torch.arange(flat_e.numel(), device=x_flat.device) - starts[sorted_e]
+
+        buf = x_flat.new_zeros((self.n_experts, max_c, d))
+        buf[sorted_e, slot_pos] = x_flat[sorted_tok]
+
+        gate = torch.bmm(buf, self.w_gate)
+        up = torch.bmm(buf, self.w_up)
+        out_buf = torch.bmm(self.dropout(F.silu(gate) * up), self.w_down)
+
+        routed_out = x_flat.new_zeros((n_tokens, d))
+        routed_out.index_add_(0, sorted_tok, out_buf[sorted_e, slot_pos] * sorted_w)
+        return routed_out
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         b, t, d = x.shape
@@ -453,19 +571,14 @@ class SparseMoE(nn.Module):
             topk_weights / topk_weights.sum(dim=-1, keepdim=True).clamp_min(1e-9)
         ).to(x.dtype)
 
-        # Dispatch tokens to each routed expert
-        routed_out = torch.zeros_like(x_flat)
-        counts = torch.zeros(self.n_experts, device=x.device, dtype=torch.float32)
-        for e_idx, expert in enumerate(self.experts):
-            token_idx, slot_idx = torch.where(topk_idx == e_idx)
-            counts[e_idx] = token_idx.numel()
-            if token_idx.numel() == 0:
-                continue
-            expert_out = expert(x_flat[token_idx])
-            w = topk_weights[token_idx, slot_idx].unsqueeze(-1)
-            routed_out.index_add_(0, token_idx, expert_out * w)
+        counts = torch.bincount(topk_idx.reshape(-1), minlength=self.n_experts)
 
-        load = counts / max(1, n_tokens * self.top_k)
+        if n_tokens <= 4:
+            routed_out = self._forward_tiny(x_flat, topk_idx, topk_weights)
+        else:
+            routed_out = self._forward_batched(x_flat, topk_idx, topk_weights, counts)
+
+        load = counts.float() / max(1, n_tokens * self.top_k)
         # Update aux-loss-free bias ONLY during training (keeps eval() 100% deterministic)
         if self.training and self.bias_update_speed > 0.0:
             with torch.no_grad():
@@ -664,6 +777,13 @@ class PicoLM(nn.Module):
             if name.endswith("o_proj.weight") or name.endswith("w_down.weight"):
                 nn.init.normal_(param, mean=0.0, std=resid_std)
 
+        # Initialize stacked 3D SparseMoE expert weights cleanly
+        for module in self.modules():
+            if isinstance(module, SparseMoE):
+                nn.init.normal_(module.w_gate, mean=0.0, std=0.02)
+                nn.init.normal_(module.w_up, mean=0.0, std=0.02)
+                nn.init.normal_(module.w_down, mean=0.0, std=resid_std)
+
         # Initialize GatedDeltaNet decay bias to +2.0 (alpha ~ 0.88, gentle decay)
         for module in self.modules():
             if isinstance(module, GatedDeltaNet) and module.a_proj.bias is not None:
@@ -672,6 +792,24 @@ class PicoLM(nn.Module):
         # Initialize Engram v_proj small so it starts near identity
         if self.engram is not None:
             nn.init.normal_(self.engram.v_proj.weight, mean=0.0, std=0.01)
+
+    def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
+        """Load state_dict, transparently upgrading legacy ModuleList SparseMoE weights if present."""
+        if any(".ffn.experts.0.w_gate.weight" in k for k in state_dict):
+            upgraded = dict(state_dict)
+            for idx, layer in enumerate(self.layers):
+                prefix = f"layers.{idx}.ffn"
+                if f"{prefix}.experts.0.w_gate.weight" not in upgraded:
+                    continue
+                n_exp = self.config.n_routed_experts
+                for proj in ("w_gate", "w_up", "w_down"):
+                    mats = [
+                        upgraded.pop(f"{prefix}.experts.{e}.{proj}.weight").transpose(0, 1)
+                        for e in range(n_exp)
+                    ]
+                    upgraded[f"{prefix}.{proj}"] = torch.stack(mats, dim=0)
+            state_dict = upgraded
+        return super().load_state_dict(state_dict, strict=strict, assign=assign)
 
     def forward(
         self,
@@ -791,7 +929,11 @@ class PicoLM(nn.Module):
             n_inactive = self.config.n_routed_experts - self.config.n_active_experts
             for layer in self.layers:
                 if isinstance(layer.ffn, SparseMoE):
-                    per_expert = sum(p.numel() for p in layer.ffn.experts[0].parameters())
+                    per_expert = (
+                        layer.ffn.w_gate[0].numel()
+                        + layer.ffn.w_up[0].numel()
+                        + layer.ffn.w_down[0].numel()
+                    )
                     inactive_moe += n_inactive * per_expert
 
         # Active inference params exclude unused routed experts, MTP head, and Engram lookup tables
