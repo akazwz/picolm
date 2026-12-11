@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "picolm"
+version = "0.1.0"
+description = "picolm: minimal from-scratch bilingual (ZH/EN) chat LLM with Qwen4-style hybrid architecture in pure PyTorch"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.2",
+    "tokenizers>=0.19",
+    "datasets>=2.19",
+    "numpy>=1.26",
+    "tqdm>=4.66",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["picolm*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]

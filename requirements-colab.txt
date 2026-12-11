@@ -1,0 +1,5 @@
+# Lightweight dependencies for Google Colab (keeps Colab's preinstalled CUDA PyTorch untouched)
+tokenizers>=0.19
+datasets>=2.19
+tqdm>=4.66
+numpy>=1.26
