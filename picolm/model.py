@@ -751,7 +751,7 @@ class PicoLM(nn.Module):
         self.register_buffer("rope_cos", cos, persistent=False)
         self.register_buffer("rope_sin", sin, persistent=False)
 
-        self.last_loss_breakdown: dict[str, float] = {}
+        self._last_loss_tensors: dict[str, torch.Tensor | float] = {}
 
         # Initialize weights cleanly, then apply special overrides and weight tying
         self.apply(self._init_weights)
@@ -849,46 +849,53 @@ class PicoLM(nn.Module):
 
         loss: torch.Tensor | None = None
         if targets is not None:
-            if (targets != -100).any():
-                main_loss = F.cross_entropy(
+            # Zero-sync, NaN-safe CE (handles all -100 targets without .any() host sync)
+            valid_main = (targets != -100).sum().clamp_min(1)
+            main_loss = (
+                F.cross_entropy(
                     logits.view(-1, logits.size(-1)),
                     targets.view(-1),
                     ignore_index=-100,
+                    reduction="sum",
                 )
-            else:
-                main_loss = logits.sum() * 0.0
+                / valid_main
+            )
 
             total_loss = main_loss
-            mtp_val = 0.0
-            moe_val = 0.0
+            mtp_t: torch.Tensor | float = 0.0
+            moe_t: torch.Tensor | float = 0.0
 
             # Multi-Token Prediction (t+2) auxiliary training loss
             if self.mtp_head is not None and t >= 2 and self.config.mtp_loss_weight > 0.0:
                 mtp_targets = targets[:, 1:]
-                if (mtp_targets != -100).any():
-                    next_embeds = self.tok_embeddings(input_ids[:, 1:])
-                    h_mtp = self.mtp_head(
-                        h_backbone[:, :-1], next_embeds, self.rope_cos, self.rope_sin
-                    )
-                    mtp_logits = self.lm_head(h_mtp)
-                    mtp_loss = F.cross_entropy(
+                next_embeds = self.tok_embeddings(input_ids[:, 1:])
+                h_mtp = self.mtp_head(
+                    h_backbone[:, :-1], next_embeds, self.rope_cos, self.rope_sin
+                )
+                mtp_logits = self.lm_head(h_mtp)
+                valid_mtp = (mtp_targets != -100).sum().clamp_min(1)
+                mtp_loss = (
+                    F.cross_entropy(
                         mtp_logits.reshape(-1, mtp_logits.size(-1)),
                         mtp_targets.reshape(-1),
                         ignore_index=-100,
+                        reduction="sum",
                     )
-                    total_loss = total_loss + self.config.mtp_loss_weight * mtp_loss
-                    mtp_val = float(mtp_loss.detach().item())
+                    / valid_mtp
+                )
+                total_loss = total_loss + self.config.mtp_loss_weight * mtp_loss
+                mtp_t = mtp_loss.detach()
 
             if moe_aux_losses and self.config.moe_aux_loss_weight > 0.0:
                 moe_aux = torch.stack(moe_aux_losses).mean()
                 total_loss = total_loss + self.config.moe_aux_loss_weight * moe_aux
-                moe_val = float(moe_aux.detach().item())
+                moe_t = moe_aux.detach()
 
             loss = total_loss
-            self.last_loss_breakdown = {
-                "main": float(main_loss.detach().item()),
-                "mtp": mtp_val,
-                "moe_aux": moe_val,
+            self._last_loss_tensors = {
+                "main": main_loss.detach(),
+                "mtp": mtp_t,
+                "moe_aux": moe_t,
             }
 
         present_cache = (
@@ -901,6 +908,14 @@ class PicoLM(nn.Module):
             else None
         )
         return logits, loss, present_cache
+
+    @property
+    def last_loss_breakdown(self) -> dict[str, float]:
+        """Convert detached loss breakdown tensors to Python floats on demand."""
+        return {
+            k: (float(v.item()) if isinstance(v, torch.Tensor) else float(v))
+            for k, v in self._last_loss_tensors.items()
+        }
 
     def count_parameters(self) -> dict[str, int]:
         """Return unique parameter counts: total, active (per token at inference), engram, mtp."""

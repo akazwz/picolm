@@ -90,6 +90,10 @@ def main() -> None:
 
     set_seed(args.seed)
     device, dtype = resolve_device_and_dtype(args.device, args.dtype)
+    if device.type == "cuda":
+        torch.set_float32_matmul_precision("high")
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     tokenizer = BilingualTokenizer.load(args.tokenizer)
@@ -129,12 +133,14 @@ def main() -> None:
     )
 
     collate_fn = make_sft_collate_fn(pad_id=tokenizer.pad_id, max_seq_len=config.max_seq_len)
+    train_workers = 2 if device.type == "cuda" else 0
     train_loader = DataLoader(
         train_ds,
         batch_size=args.batch_size,
         shuffle=True,
         collate_fn=collate_fn,
-        num_workers=0,
+        num_workers=train_workers,
+        persistent_workers=(train_workers > 0),
         pin_memory=(device.type == "cuda"),
     )
     val_loader = DataLoader(
@@ -191,9 +197,9 @@ def main() -> None:
             pg["lr"] = lr
 
         optimizer.zero_grad(set_to_none=True)
-        accum_total = 0.0
-        accum_main = 0.0
-        accum_mtp = 0.0
+        accum_total = torch.zeros((), device=device, dtype=torch.float32)
+        accum_main = torch.zeros((), device=device, dtype=torch.float32)
+        accum_mtp = torch.zeros((), device=device, dtype=torch.float32)
         step_tokens = 0
 
         for _ in range(args.grad_accum):
@@ -211,10 +217,14 @@ def main() -> None:
             else:
                 scaled_loss.backward()
 
-            accum_total += float(loss.detach().item()) / args.grad_accum
-            bd = model.last_loss_breakdown
-            accum_main += bd.get("main", 0.0) / args.grad_accum
-            accum_mtp += bd.get("mtp", 0.0) / args.grad_accum
+            accum_total = accum_total + loss.detach().float()
+            bd = unwrap_model(model)._last_loss_tensors
+            m_val = bd.get("main")
+            if isinstance(m_val, torch.Tensor):
+                accum_main = accum_main + m_val.float()
+            mtp_val = bd.get("mtp")
+            if isinstance(mtp_val, torch.Tensor):
+                accum_mtp = accum_mtp + mtp_val.float()
 
         if args.grad_clip > 0:
             if use_scaler:
@@ -229,12 +239,16 @@ def main() -> None:
 
         cur_step = step + 1
         if cur_step % args.log_interval == 0 or cur_step == 1 or cur_step == max_steps:
+            inv_ga = 1.0 / args.grad_accum
+            tot_f = float(accum_total.item()) * inv_ga
+            main_f = float(accum_main.item()) * inv_ga
+            mtp_f = float(accum_mtp.item()) * inv_ga
             dt = max(1e-6, time.perf_counter() - t0)
             tps = (step_tokens * args.log_interval) / dt if cur_step > 1 else step_tokens / dt
             t0 = time.perf_counter()
             print(
                 f"sft step {cur_step:5d}/{max_steps} | "
-                f"loss {accum_total:.4f} (main {accum_main:.4f}, mtp {accum_mtp:.4f}) | "
+                f"loss {tot_f:.4f} (main {main_f:.4f}, mtp {mtp_f:.4f}) | "
                 f"lr {lr:.2e} | {tps:,.0f} tok/s"
             )
             with open(metrics_path, "a", encoding="utf-8") as mf:
@@ -242,9 +256,9 @@ def main() -> None:
                     json.dumps(
                         {
                             "step": cur_step,
-                            "loss": accum_total,
-                            "main_loss": accum_main,
-                            "mtp_loss": accum_mtp,
+                            "loss": tot_f,
+                            "main_loss": main_f,
+                            "mtp_loss": mtp_f,
                             "lr": lr,
                         }
                     )
