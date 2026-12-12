@@ -12,6 +12,7 @@ import torch.nn.functional as F
 from picolm.config import PRESETS, ModelConfig
 from picolm.data import PretrainDataset, SFTDataset, make_sft_collate_fn
 from picolm.generate import GenerationConfig, generate_reply, generate_text
+from picolm.kernels import describe_active_kernels
 from picolm.model import PicoLM, deltanet_chunk, deltanet_recurrent
 from picolm.tokenizer import BilingualTokenizer
 from scripts.make_toy_data import build_toy_datasets
@@ -198,6 +199,54 @@ def test_all_ignored_targets_no_nan() -> None:
     assert logits.shape == (2, 16, 256)
     assert loss is not None and torch.isfinite(loss)
     loss.backward()
+
+    model.zero_grad(set_to_none=True)
+    logits_none, loss_no_logits, _ = model(ids, targets=targets, return_logits=False)
+    assert logits_none is None
+    assert loss_no_logits is not None and torch.isfinite(loss_no_logits)
+    loss_no_logits.backward()
+
+
+def test_return_logits_false_matches_true_and_zero_token_moe() -> None:
+    """Verify return_logits=False produces identical loss/grads, and MoE handles 0-token experts."""
+    torch.manual_seed(99)
+    cfg = ModelConfig.from_preset("tiny", vocab_size=256, max_seq_len=32)
+    model = PicoLM(cfg)
+    model.eval()
+    ids = torch.randint(4, 256, (2, 12))
+    targets = torch.randint(4, 256, (2, 12))
+
+    # Force a 0-token expert by setting extreme negative bias on expert 0
+    moe = model.layers[0].ffn
+    with torch.no_grad():
+        moe.expert_bias[0] = -100.0
+    x_moe = torch.randn(2, 6, cfg.d_model)
+    with torch.no_grad():
+        out_batched, _ = moe(x_moe)
+        out_tiny = torch.cat(
+            [
+                torch.cat([moe(x_moe[b : b + 1, t : t + 1])[0] for t in range(x_moe.size(1))], dim=1)
+                for b in range(x_moe.size(0))
+            ],
+            dim=0,
+        )
+    assert torch.allclose(out_batched, out_tiny, atol=1e-4, rtol=1e-4)
+
+    model.zero_grad(set_to_none=True)
+    logits, loss_a, _ = model(ids, targets=targets, return_logits=True)
+    assert logits is not None and logits.shape == (2, 12, 256)
+    loss_a.backward()
+    grad_a = model.lm_head.weight.grad.clone()
+
+    model.zero_grad(set_to_none=True)
+    logits_b, loss_b, _ = model(ids, targets=targets, return_logits=False)
+    assert logits_b is None
+    loss_b.backward()
+    grad_b = model.lm_head.weight.grad.clone()
+
+    assert torch.allclose(loss_a, loss_b, atol=1e-6, rtol=1e-6)
+    assert torch.allclose(grad_a, grad_b, atol=1e-5, rtol=1e-5)
+    assert "non-CUDA" in describe_active_kernels(torch.device("cpu"), torch.float32)
 
 
 def test_end_to_end_pipeline_loss_drops(tmp_path: Path) -> None:

@@ -23,6 +23,14 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from picolm.config import ModelConfig
+from picolm.kernels import (
+    fla_gated_delta_rule,
+    grouped_mm,
+    is_fla_deltanet_available,
+    is_grouped_mm_available,
+    is_liger_ce_available,
+    liger_fused_linear_ce,
+)
 
 
 @dataclass
@@ -309,21 +317,51 @@ class GatedDeltaNet(nn.Module):
         qkv = self.qkv_proj(x).transpose(1, 2)  # (B, 3D, T)
         if past_state is None:
             conv_prefix = torch.zeros(b, 3 * d, k_pad, device=x.device, dtype=qkv.dtype)
-            state = torch.zeros(
-                b, self.n_heads, self.head_dim, self.head_dim, device=x.device, dtype=torch.float32
-            )
+            init_state: torch.Tensor | None = None
         else:
-            conv_prefix, state = past_state
-            state = state.float()
+            conv_prefix, raw_state = past_state
+            init_state = raw_state.float()
 
         combined = torch.cat([conv_prefix, qkv], dim=-1)  # (B, 3D, K - 1 + T)
         new_conv_state = combined[:, :, -k_pad:] if use_cache else None
 
         qkv_conv = F.silu(self.conv1d(combined)).transpose(1, 2)  # (B, T, 3D)
-        q, k, v = qkv_conv.chunk(3, dim=-1)
-        q = q.view(b, t, self.n_heads, self.head_dim).transpose(1, 2)
-        k = k.view(b, t, self.n_heads, self.head_dim).transpose(1, 2)
-        v = v.view(b, t, self.n_heads, self.head_dim).transpose(1, 2)
+        q_raw, k_raw, v_raw = qkv_conv.chunk(3, dim=-1)
+
+        # Fast path: FLA Triton fused Gated DeltaNet on CUDA (T > 1), zero transposes, scale=1.0
+        if x.is_cuda and t > 1 and is_fla_deltanet_available():
+            q_bthd = q_raw.view(b, t, self.n_heads, self.head_dim)
+            k_bthd = k_raw.view(b, t, self.n_heads, self.head_dim)
+            v_bthd = v_raw.view(b, t, self.n_heads, self.head_dim)
+            log_alpha_bth = F.logsigmoid(self.a_proj(x).float())  # (B, T, H) <= 0
+            beta_bth = torch.sigmoid(self.b_proj(x).float())  # (B, T, H) in (0, 1)
+
+            o_bthd, state = fla_gated_delta_rule(
+                q_bthd,
+                k_bthd,
+                v_bthd,
+                log_alpha_bth,
+                beta_bth,
+                initial_state=init_state,
+                output_final_state=use_cache,
+            )
+            o = self.out_norm(o_bthd.to(x.dtype)).reshape(b, t, d)
+            o = o * F.silu(self.g_proj(x))
+            out = self.dropout(self.o_proj(o))
+            next_state = (new_conv_state, state) if use_cache else None
+            return out, next_state
+
+        # Pure-PyTorch reference path (CPU, T == 1 decoding, or when FLA is unavailable)
+        if init_state is None:
+            state = torch.zeros(
+                b, self.n_heads, self.head_dim, self.head_dim, device=x.device, dtype=torch.float32
+            )
+        else:
+            state = init_state
+
+        q = q_raw.view(b, t, self.n_heads, self.head_dim).transpose(1, 2)
+        k = k_raw.view(b, t, self.n_heads, self.head_dim).transpose(1, 2)
+        v = v_raw.view(b, t, self.n_heads, self.head_dim).transpose(1, 2)
 
         # 2. L2-normalize Q and K in float32 for contractive Delta Rule stability
         q_f32 = F.normalize(q.float(), p=2, dim=-1)
@@ -522,6 +560,52 @@ class SparseMoE(nn.Module):
         exp_out = torch.einsum("nkf,nkfd->nkd", act, self.w_down[topk_idx])
         return (exp_out * topk_weights.unsqueeze(-1)).sum(dim=1)
 
+    def _forward_grouped_mm(
+        self,
+        x_flat: torch.Tensor,
+        topk_idx: torch.Tensor,
+        topk_weights: torch.Tensor,
+        counts: torch.Tensor,
+    ) -> torch.Tensor:
+        """Zero-sync, 16-aligned static-shape CUDA grouped_mm path for SM80+ BF16."""
+        n_tokens, d = x_flat.shape
+        total_assign = n_tokens * self.top_k
+        flat_e = topk_idx.reshape(-1)
+        flat_w = topk_weights.reshape(-1, 1)
+        flat_tok = torch.arange(n_tokens, device=x_flat.device).repeat_interleave(self.top_k)
+
+        order = torch.argsort(flat_e)
+        sorted_e = flat_e[order]
+        sorted_tok = flat_tok[order]
+        sorted_w = flat_w[order]
+
+        # Each expert gets ((count + 16) // 16) * 16 rows: always >= 16 (no 0-token hang)
+        # and always multiple of 16 (TMA/CUTLASS alignment), with static buffer upper bound.
+        padded_counts = ((counts + 16) // 16) * 16
+        offs = padded_counts.cumsum(0, dtype=torch.int32)
+        orig_starts = F.pad(counts.cumsum(0)[:-1], (1, 0))
+        pad_starts = F.pad(offs[:-1].to(torch.long), (1, 0))
+        slot_in_expert = torch.arange(total_assign, device=x_flat.device) - orig_starts[sorted_e]
+        dest_idx = pad_starts[sorted_e] + slot_in_expert
+
+        buf_rows = total_assign + 16 * self.n_experts + 16
+        buf = x_flat.new_zeros((buf_rows, d)).index_copy(0, dest_idx, x_flat[sorted_tok])
+
+        w_gate = self.w_gate.to(x_flat.dtype)
+        w_up = self.w_up.to(x_flat.dtype)
+        w_down = self.w_down.to(x_flat.dtype)
+        w_gu = torch.cat([w_gate, w_up], dim=-1)  # (E, D, 2*d_ff)
+
+        gu = grouped_mm(buf, w_gu, offs=offs)
+        gate, up = gu.chunk(2, dim=-1)
+        act = self.dropout(F.silu(gate) * up)
+        out_buf = grouped_mm(act, w_down, offs=offs)
+
+        routed_out = x_flat.new_zeros((n_tokens, d)).index_add(
+            0, sorted_tok, out_buf.index_select(0, dest_idx) * sorted_w
+        )
+        return routed_out
+
     def _forward_batched(
         self,
         x_flat: torch.Tensor,
@@ -547,8 +631,8 @@ class SparseMoE(nn.Module):
         buf = x_flat.new_zeros((self.n_experts, max_c, d))
         buf[sorted_e, slot_pos] = x_flat[sorted_tok]
 
-        gate = torch.bmm(buf, self.w_gate)
-        up = torch.bmm(buf, self.w_up)
+        w_gu = torch.cat([self.w_gate, self.w_up], dim=-1)
+        gate, up = torch.bmm(buf, w_gu).chunk(2, dim=-1)
         out_buf = torch.bmm(self.dropout(F.silu(gate) * up), self.w_down)
 
         routed_out = x_flat.new_zeros((n_tokens, d))
@@ -575,6 +659,8 @@ class SparseMoE(nn.Module):
 
         if n_tokens <= 4:
             routed_out = self._forward_tiny(x_flat, topk_idx, topk_weights)
+        elif is_grouped_mm_available(x_flat.device, x_flat.dtype):
+            routed_out = self._forward_grouped_mm(x_flat, topk_idx, topk_weights, counts)
         else:
             routed_out = self._forward_batched(x_flat, topk_idx, topk_weights, counts)
 
@@ -811,13 +897,38 @@ class PicoLM(nn.Module):
             state_dict = upgraded
         return super().load_state_dict(state_dict, strict=strict, assign=assign)
 
+    def _compute_lm_loss(
+        self,
+        hidden: torch.Tensor,
+        targets: torch.Tensor,
+        return_logits: bool,
+    ) -> tuple[torch.Tensor | None, torch.Tensor]:
+        """Compute LM cross-entropy, using Liger fused linear CE when logits are not needed."""
+        if not return_logits and hidden.is_cuda and is_liger_ce_available():
+            loss = liger_fused_linear_ce(hidden, self.lm_head.weight, targets)
+            return None, loss
+
+        logits = self.lm_head(hidden)
+        valid = (targets != -100).sum().clamp_min(1)
+        loss = (
+            F.cross_entropy(
+                logits.reshape(-1, logits.size(-1)),
+                targets.reshape(-1),
+                ignore_index=-100,
+                reduction="sum",
+            )
+            / valid
+        )
+        return (logits if return_logits else None), loss
+
     def forward(
         self,
         input_ids: torch.Tensor,
         targets: torch.Tensor | None = None,
         past_cache: ModelCache | None = None,
         use_cache: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor | None, ModelCache | None]:
+        return_logits: bool = True,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, ModelCache | None]:
         _, t = input_ids.shape
         past_len = past_cache.seen_tokens if past_cache is not None else 0
         if past_len + t > self.config.max_seq_len:
@@ -845,44 +956,26 @@ class PicoLM(nn.Module):
 
         h_backbone = x
         x = self.norm(h_backbone)
-        logits = self.lm_head(x)
 
+        logits: torch.Tensor | None = None
         loss: torch.Tensor | None = None
-        if targets is not None:
-            # Zero-sync, NaN-safe CE (handles all -100 targets without .any() host sync)
-            valid_main = (targets != -100).sum().clamp_min(1)
-            main_loss = (
-                F.cross_entropy(
-                    logits.view(-1, logits.size(-1)),
-                    targets.view(-1),
-                    ignore_index=-100,
-                    reduction="sum",
-                )
-                / valid_main
-            )
+        if targets is None:
+            logits = self.lm_head(x)
+        else:
+            logits, main_loss = self._compute_lm_loss(x, targets, return_logits=return_logits)
 
             total_loss = main_loss
             mtp_t: torch.Tensor | float = 0.0
             moe_t: torch.Tensor | float = 0.0
 
-            # Multi-Token Prediction (t+2) auxiliary training loss
+            # Multi-Token Prediction (t+2) auxiliary training loss (logits never returned)
             if self.mtp_head is not None and t >= 2 and self.config.mtp_loss_weight > 0.0:
                 mtp_targets = targets[:, 1:]
                 next_embeds = self.tok_embeddings(input_ids[:, 1:])
                 h_mtp = self.mtp_head(
                     h_backbone[:, :-1], next_embeds, self.rope_cos, self.rope_sin
                 )
-                mtp_logits = self.lm_head(h_mtp)
-                valid_mtp = (mtp_targets != -100).sum().clamp_min(1)
-                mtp_loss = (
-                    F.cross_entropy(
-                        mtp_logits.reshape(-1, mtp_logits.size(-1)),
-                        mtp_targets.reshape(-1),
-                        ignore_index=-100,
-                        reduction="sum",
-                    )
-                    / valid_mtp
-                )
+                _, mtp_loss = self._compute_lm_loss(h_mtp, mtp_targets, return_logits=False)
                 total_loss = total_loss + self.config.mtp_loss_weight * mtp_loss
                 mtp_t = mtp_loss.detach()
 

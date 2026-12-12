@@ -24,6 +24,7 @@ from torch.utils.data import DataLoader
 from picolm.config import ModelConfig
 from picolm.data import SFTDataset, load_sft_records, make_sft_collate_fn
 from picolm.generate import GenerationConfig, generate_reply
+from picolm.kernels import describe_active_kernels
 from picolm.model import PicoLM
 from picolm.tokenizer import BilingualTokenizer
 from scripts.train_pretrain import (
@@ -51,7 +52,7 @@ def evaluate_sft(
         x = x.to(device, non_blocking=True)
         y = y.to(device, non_blocking=True)
         with autocast_ctx:
-            _, loss, _ = model(x, targets=y)
+            _, loss, _ = model(x, targets=y, return_logits=False)
         main_l = unwrap_model(model).last_loss_breakdown.get("main", float(loss.item()))
         losses.append(main_l)
     model.train()
@@ -85,6 +86,7 @@ def main() -> None:
     parser.add_argument("--resume", type=str, default=None, help="'auto' or SFT checkpoint path")
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--dtype", type=str, default="auto", choices=["auto", "fp32", "bf16", "fp16"])
+    parser.add_argument("--compile", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
@@ -116,6 +118,12 @@ def main() -> None:
 
     model = PicoLM(config).to(device)
     model.load_state_dict(ckpt["model"])
+    print(f"Kernels: {describe_active_kernels(device, dtype)}")
+    if args.compile and hasattr(torch, "compile"):
+        print("Compiling SFT model with torch.compile...")
+        if hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "config"):
+            torch._dynamo.config.capture_scalar_outputs = True
+        model = torch.compile(model)  # type: ignore[assignment]
 
     # Load & deterministically split SFT records
     records = load_sft_records(args.sft_data)
@@ -156,7 +164,7 @@ def main() -> None:
     max_steps = args.max_steps if args.max_steps is not None else steps_per_epoch * args.epochs
     max_steps = max(1, max_steps)
 
-    optimizer = model.configure_optimizers(
+    optimizer = unwrap_model(model).configure_optimizers(
         weight_decay=args.weight_decay,
         lr=args.lr,
         device_type=device.type,
@@ -209,7 +217,7 @@ def main() -> None:
             step_tokens += x.numel()
 
             with autocast_ctx:
-                _, loss, _ = model(x, targets=y)
+                _, loss, _ = model(x, targets=y, return_logits=False)
                 scaled_loss = loss / args.grad_accum
 
             if use_scaler:
@@ -275,7 +283,7 @@ def main() -> None:
                 atomic_torch_save(
                     {
                         "config": config.to_dict(),
-                        "model": model.state_dict(),
+                        "model": unwrap_model(model).state_dict(),
                         "step": cur_step,
                         "best_val_loss": best_val_loss,
                     },
@@ -289,14 +297,14 @@ def main() -> None:
                 stop_token_ids=(tokenizer.eos_id, tokenizer.im_end_id),
             )
             zh_reply, _ = generate_reply(
-                model,
+                unwrap_model(model),
                 tokenizer,
                 [{"role": "user", "content": "你好，请介绍一下你自己。"}],
                 device,
                 gen_cfg,
             )
             en_reply, _ = generate_reply(
-                model,
+                unwrap_model(model),
                 tokenizer,
                 [{"role": "user", "content": "Hello! What can you do?"}],
                 device,
@@ -309,7 +317,7 @@ def main() -> None:
             atomic_torch_save(
                 {
                     "config": config.to_dict(),
-                    "model": model.state_dict(),
+                    "model": unwrap_model(model).state_dict(),
                     "optimizer": optimizer.state_dict(),
                     "scaler": scaler.state_dict() if use_scaler else None,
                     "step": cur_step,

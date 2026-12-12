@@ -30,6 +30,7 @@ from torch.utils.data import DataLoader
 from picolm.config import PRESETS, ModelConfig
 from picolm.data import PretrainDataset
 from picolm.generate import GenerationConfig, generate_text
+from picolm.kernels import describe_active_kernels
 from picolm.model import PicoLM
 from picolm.tokenizer import BilingualTokenizer
 
@@ -102,7 +103,7 @@ def evaluate(
         x = x.to(device, non_blocking=True)
         y = y.to(device, non_blocking=True)
         with autocast_ctx:
-            _, loss, _ = model(x, targets=y)
+            _, loss, _ = model(x, targets=y, return_logits=False)
         # Report main CE loss for apples-to-apples perplexity comparison
         main_l = unwrap_model(model).last_loss_breakdown.get("main", float(loss.item()))
         losses.append(main_l)
@@ -175,6 +176,7 @@ def main() -> None:
         f"Engram: {param_stats['engram'] / 1e6:.2f}M | "
         f"MTP: {param_stats['mtp'] / 1e6:.2f}M"
     )
+    print(f"Kernels: {describe_active_kernels(device, dtype)}")
 
     if args.compile and hasattr(torch, "compile"):
         print("Compiling model with torch.compile...")
@@ -262,7 +264,7 @@ def main() -> None:
             step_tokens += x.numel()
 
             with autocast_ctx:
-                _, loss, _ = model(x, targets=y)
+                _, loss, _ = model(x, targets=y, return_logits=False)
                 scaled_loss = loss / args.grad_accum
 
             if use_scaler:
